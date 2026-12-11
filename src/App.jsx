@@ -2790,6 +2790,7 @@ const App = () => {
   };
 
   const closeSignatureSettingsModal = async () => {
+    setShowSignatureSettingsModal(false);
     await saveCloudSnapshotNow({
       orders,
       trips,
@@ -2797,8 +2798,6 @@ const App = () => {
       tripStages,
       printSignerSettings,
     });
-    setShowSignatureSettingsModal(false);
-    setShowSettingsModal(true);
   };
   const handleAuthFieldChange = (field) => (event) => {
     const value = String(event.target.value || "");
@@ -3454,10 +3453,7 @@ const App = () => {
           setShowAccountSettingsModal(false);
           void handleSignOut();
         }}
-        onClose={() => {
-          setShowAccountSettingsModal(false);
-          setShowSettingsModal(true);
-        }}
+        onClose={() => setShowAccountSettingsModal(false)}
       />
 
       <DriveSettingsModal
@@ -3474,10 +3470,7 @@ const App = () => {
         onConnectGoogleDrive={connectGoogleDrive}
         onSelectDriveFolder={selectDriveFolder}
         onDisconnectGoogleDrive={handleDisconnectGoogleDrive}
-        onClose={() => {
-          setShowDriveSettingsModal(false);
-          setShowSettingsModal(true);
-        }}
+        onClose={() => setShowDriveSettingsModal(false)}
       />
 
       <SignatureSettingsModal
