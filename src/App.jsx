@@ -4,6 +4,7 @@ import {
   AlternateOrderFormCard,
   SettingsModal,
   DriveSettingsModal,
+  DriveReconnectModal,
   SignatureSettingsModal,
   AccountSettingsModal,
 } from './components/ui';
@@ -159,7 +160,7 @@ const fetchGoogleDriveAccount = async (accessToken) => {
   });
   const data = await res.json();
   if (!res.ok || data.error) {
-    throw new Error(data?.error?.message || `Drive about request failed: ${res.status}`);
+    throw Object.assign(new Error(data?.error?.message || `Drive about request failed: ${res.status}`), { status: res.status });
   }
   const email = String(data?.user?.emailAddress || '').trim();
   const name = String(data?.user?.displayName || '').trim();
@@ -438,6 +439,7 @@ const App = () => {
   });
   const [showSettingsModal, setShowSettingsModal] = React.useState(false);
   const [showDriveSettingsModal, setShowDriveSettingsModal] = React.useState(false);
+  const [showDriveReconnectModal, setShowDriveReconnectModal] = React.useState(false);
   const [shouldAutoOpenDrivePicker, setShouldAutoOpenDrivePicker] = React.useState(false);
   const [showSignatureSettingsModal, setShowSignatureSettingsModal] = React.useState(false);
   const [showAccountSettingsModal, setShowAccountSettingsModal] = React.useState(false);
@@ -982,7 +984,89 @@ const App = () => {
     localStorage.setItem(DRIVE_OPS_QUEUE_STORAGE_KEY, JSON.stringify(driveOpsQueue));
   }, [driveOpsQueue]);
 
-  // On app load: handle OAuth redirect, check stored tokens and refresh if needed
+  const driveRefreshRef = React.useRef(null);
+  const clearGoogleDriveSession = React.useCallback(({ notify = false } = {}) => {
+    localStorage.removeItem('gdrive_tokens');
+    localStorage.removeItem('gdrive_account');
+    driveRefreshRef.current = null;
+    setDriveConnected(false);
+    setDriveFolderAccess({ key: "", status: "", error: "" });
+    setDriveAccount(null);
+    if (notify) setDriveHint(RU.appMessages.driveSyncDisabled);
+  }, []);
+
+  const requireDriveReconnect = () => {
+    clearGoogleDriveSession();
+    setShowDriveReconnectModal(true);
+    const message = "Сессия Google Drive истекла или была отозвана. Нажмите «Подключить Drive».";
+    setDriveHint(message);
+    return bindingBlocked(message);
+  };
+
+  const ensureAccessToken = async ({ rejectedToken } = {}) => {
+    const tokens = getStoredTokens();
+    const fresh = tokens.access_token && Date.now() < tokens.expires_at - 60000;
+    if (fresh && tokens.access_token !== rejectedToken) return tokens.access_token;
+    if (!tokens.refresh_token) {
+      if (tokens.access_token) throw requireDriveReconnect();
+      throw bindingBlocked(RU.appMessages.connectDriveFirst);
+    }
+
+    if (driveRefreshRef.current?.token === tokens.refresh_token) return driveRefreshRef.current.promise;
+    const refresh = { token: tokens.refresh_token };
+    const assertSession = () => {
+      if (driveRefreshRef.current !== refresh || getStoredTokens().refresh_token !== refresh.token) {
+        throw bindingBlocked(RU.appMessages.connectDriveFirst);
+      }
+    };
+    refresh.promise = (async () => {
+      await ensureBackendAwake();
+      assertSession();
+      const response = await fetch(`${API_BASE_URL}/oauth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refresh.token, grant_type: 'refresh_token' }),
+      });
+      const data = await response.json();
+      assertSession();
+      if (data.error === 'invalid_grant') throw requireDriveReconnect();
+      if (!response.ok || data.error || !data.access_token) {
+        throw Object.assign(new Error(data.error_description || data.error || 'refresh_token_failed'), { status: response.status });
+      }
+      setStoredTokens({
+        ...tokens,
+        access_token: data.access_token,
+        refresh_token: data.refresh_token || refresh.token,
+        expires_at: Date.now() + (data.expires_in || 3600) * 1000,
+      });
+      setDriveConnected(true);
+      return data.access_token;
+    })().finally(() => {
+      if (driveRefreshRef.current === refresh) driveRefreshRef.current = null;
+    });
+    driveRefreshRef.current = refresh;
+    return refresh.promise;
+  };
+
+  const withDriveAccessToken = async (operation) => {
+    const token = await ensureAccessToken();
+    try {
+      return await operation(token);
+    } catch (error) {
+      if (error.status !== 401) throw error;
+      const refreshedToken = await ensureAccessToken({ rejectedToken: token });
+      try {
+        return await operation(refreshedToken);
+      } catch (retryError) {
+        if (retryError.status === 401 && getStoredTokens().access_token === refreshedToken) {
+          throw requireDriveReconnect();
+        }
+        throw retryError;
+      }
+    }
+  };
+
+  // Restore the Drive session or exchange an incoming OAuth code.
   React.useEffect(() => {
     (async () => {
       const shouldRestoreDriveModal =
@@ -994,60 +1078,23 @@ const App = () => {
         setShowDriveSettingsModal(true);
       };
 
-      // If tokens exist and not expired, mark connected
-      const toks = getStoredTokens();
-      if (toks && toks.access_token && toks.expires_at && Date.now() < toks.expires_at - 60000) {
-        setDriveConnected(true);
-        setDriveHint(RU.appMessages.driveConnected);
-        try {
-          const account = await fetchGoogleDriveAccount(toks.access_token);
-          setDriveAccount(account);
-          setStoredDriveAccount(account);
-        } catch (err) {
-          console.warn('Не удалось получить данные аккаунта Google Drive:', err);
-        }
-        restoreDriveModalIfNeeded();
-        return; 
-      }
-
-      
-      if (toks && toks.refresh_token) {
-        try {
-          setDriveHint(RU.appMessages.driveRefreshing);
-          const res = await fetch(`${API_BASE_URL}/oauth/token`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ refresh_token: toks.refresh_token, grant_type: 'refresh_token' }),
-          });
-          const data = await res.json();
-          if (data.error) throw new Error(data.error_description || data.error);
-          
-          const newTokens = {
-            ...toks,
-            access_token: data.access_token,
-            expires_at: Date.now() + (data.expires_in || 3600) * 1000,
-          };
-          setStoredTokens(newTokens);
-          setDriveConnected(true);
-          setDriveHint(RU.appMessages.driveConnected);
-          try {
-            const account = await fetchGoogleDriveAccount(newTokens.access_token);
-            setDriveAccount(account);
-            setStoredDriveAccount(account);
-          } catch (err) {
-            console.warn('Не удалось получить данные аккаунта Google Drive:', err);
-          }
-          restoreDriveModalIfNeeded();
-          return;
-        } catch (err) {
-          console.warn('Не удалось обновить токен:', err.message);
-          // Продолжаем дальше, ниже обработаем redirect code если есть
-        }
-      }
-
-      // Проверить, пришел ли код авторизации после редиректа
       const params = new URLSearchParams(window.location.search);
       const code = params.get('code');
+      const toks = getStoredTokens();
+      if (!code && (toks.access_token || toks.refresh_token)) {
+        try {
+          setDriveHint(RU.appMessages.driveRefreshing);
+          const account = await withDriveAccessToken(fetchGoogleDriveAccount);
+          setDriveAccount(account);
+          setStoredDriveAccount(account);
+          setDriveConnected(true);
+          setDriveHint(RU.appMessages.driveConnected);
+        } catch (err) {
+          setDriveConnected(false);
+          setDriveHint(err.driveBindingBlocked ? err.message : RU.appMessages.driveConnectFailed);
+        }
+      }
+
       if (!code) {
         restoreDriveModalIfNeeded();
         return;
@@ -1061,7 +1108,7 @@ const App = () => {
           body: JSON.stringify({ code }),
         });
         const data = await res.json();
-        if (data.error) throw new Error(data.error_description || data.error || JSON.stringify(data));
+        if (!res.ok || data.error || !data.access_token) throw new Error(data.error_description || data.error || 'Drive token exchange failed');
 
         const tokens = {
           access_token: data.access_token,
@@ -1806,17 +1853,6 @@ const App = () => {
       printSignerSettings,
     });
   };
-  const clearGoogleDriveSession = React.useCallback(({ notify = false } = {}) => {
-    localStorage.removeItem('gdrive_tokens');
-    localStorage.removeItem('gdrive_account');
-    setDriveConnected(false);
-    setDriveFolderAccess({ key: "", status: "", error: "" });
-    setDriveAccount(null);
-    if (notify) {
-      setDriveHint(RU.appMessages.driveSyncDisabled);
-    }
-  }, []);
-
   const connectGoogleDrive = async () => {
     if (isE2EWorkspace) {
       setStoredTokens({
@@ -1884,7 +1920,7 @@ const App = () => {
         if (isSupabaseEnabled) {
           try {
             await driveBinding.assertCurrent(selectedDriveFolder?.id);
-            await verifyDriveFolder(selectedDriveFolder.id, await ensureAccessToken());
+            await withDriveAccessToken((token) => verifyDriveFolder(selectedDriveFolder.id, token));
           } catch (error) {
             setDriveFolderAccess({ key: driveFolderAccessKey, status: "blocked", error: error.message });
             throw bindingBlocked(error.message);
@@ -1931,46 +1967,22 @@ const App = () => {
     setDriveOpsQueue((prev) => prev.filter((item) => item.opKey !== opKey));
   }, []);
 
-  const ensureAccessToken = async ({ forceRefresh = false } = {}) => {
-    const toks = getStoredTokens();
-    const hasFreshToken = toks && toks.access_token && toks.expires_at && Date.now() < toks.expires_at - 60000;
-    if (!forceRefresh && hasFreshToken) {
-      return toks.access_token;
-    }
-
-    if (toks && toks.refresh_token) {
-      await ensureBackendAwake();
-      const res = await fetch(`${API_BASE_URL}/oauth/token`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refresh_token: toks.refresh_token, grant_type: 'refresh_token' }),
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        throw new Error(data?.error_description || data?.error || 'refresh_token_failed');
-      }
-      const newTokens = {
-        ...toks,
-        access_token: data.access_token,
-        expires_at: Date.now() + (data.expires_in || 3600) * 1000,
-      };
-      setStoredTokens(newTokens);
-      setDriveConnected(true);
-      return newTokens.access_token;
-    }
-    throw new Error('Drive authorization is required');
-  };
   React.useEffect(() => {
-    if (!isSupabaseEnabled || !driveConnected || !driveBinding.ready || !selectedDriveFolder?.id) return undefined;
+    if (!driveConnected) return undefined;
     let cancelled = false;
     let checking = false;
-    setDriveFolderAccess({ key: driveFolderAccessKey, status: "checking", error: "" });
+    const folderId = isSupabaseEnabled && driveBinding.ready ? selectedDriveFolder?.id : null;
+    if (folderId) setDriveFolderAccess({ key: driveFolderAccessKey, status: "checking", error: "" });
     const check = async () => {
       if (checking || cancelled) return;
       checking = true;
       try {
-        await verifyDriveFolder(selectedDriveFolder.id, await ensureAccessToken());
-        if (!cancelled) setDriveFolderAccess({ key: driveFolderAccessKey, status: "ready", error: "" });
+        if (folderId) {
+          await withDriveAccessToken((token) => verifyDriveFolder(folderId, token));
+          if (!cancelled) setDriveFolderAccess({ key: driveFolderAccessKey, status: "ready", error: "" });
+        } else {
+          await ensureAccessToken();
+        }
       } catch (error) {
         if (!cancelled) setDriveFolderAccess({ key: driveFolderAccessKey, status: "blocked", error: error.message });
       } finally { checking = false; }
@@ -1982,11 +1994,11 @@ const App = () => {
   }, [driveConnected, driveBinding.ready, selectedDriveFolder?.id, driveFolderAccessKey]);
 
   const driveRequest = async (url, { method = 'GET', body = null, retries = 2, allow404 = false } = {}) => {
-    let forceRefresh = false;
+    let rejectedToken;
 
     for (let attempt = 0; attempt <= retries; attempt += 1) {
       try {
-        const accessToken = await ensureAccessToken({ forceRefresh });
+        const accessToken = await ensureAccessToken({ rejectedToken });
         if (isSupabaseEnabled && method !== 'GET') await driveBinding.assertCurrent(selectedDriveFolder?.id);
         const response = await fetch(url, {
           method,
@@ -2011,9 +2023,12 @@ const App = () => {
           }
         }
 
-        if (response.status === 401 && !forceRefresh) {
-          forceRefresh = true;
+        if (response.status === 401 && !rejectedToken) {
+          rejectedToken = accessToken;
           if (attempt < retries) continue;
+        }
+        if (response.status === 401 && getStoredTokens().access_token === accessToken) {
+          throw requireDriveReconnect();
         }
 
         if (!response.ok) {
@@ -2543,7 +2558,7 @@ const App = () => {
             };
             setDriveFolderSaving(true);
             void (async () => {
-              const checked = await verifyDriveFolder(folderObj.id, await ensureAccessToken());
+              const checked = await withDriveAccessToken((token) => verifyDriveFolder(folderObj.id, token));
               if (isSupabaseEnabled) await driveBinding.save(checked, expectedBinding);
               else setSelectedDriveFolder(checked);
               setDriveHint(`${RU.appMessages.folderSelectedPrefix} ${checked.name}`);
@@ -2557,7 +2572,7 @@ const App = () => {
       picker.setVisible(true);
     } catch (err) {
       console.error(err);
-      setDriveHint(err.code === "GOOGLE_PICKER_LOAD_FAILED" ? err.message : RU.appMessages.folderOpenFailed);
+      setDriveHint(err.driveBindingBlocked || err.code === "GOOGLE_PICKER_LOAD_FAILED" ? err.message : RU.appMessages.folderOpenFailed);
     } finally {
       drivePickerLoadingRef.current = false;
       setDrivePickerLoading(false);
@@ -3471,6 +3486,16 @@ const App = () => {
         onPrintSignerChange={handlePrintSignerChange}
         onClose={closeSignatureSettingsModal}
       />
+
+      {showDriveReconnectModal && (
+        <DriveReconnectModal
+          onConnect={() => {
+            setShowDriveReconnectModal(false);
+            void connectGoogleDrive();
+          }}
+          onCancel={() => setShowDriveReconnectModal(false)}
+        />
+      )}
 
       {cargoCheckNoticeModal.isOpen && (
         <div

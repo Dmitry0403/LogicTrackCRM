@@ -631,6 +631,40 @@ export function SignatureSettingsModal({
   );
 }
 
+export function DriveReconnectModal({ onConnect, onCancel }) {
+  const dialogRef = React.useRef(null);
+
+  React.useEffect(() => {
+    const dialog = dialogRef.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="modal-card workflow-modal drive-reconnect-modal"
+      aria-labelledby="drive-reconnect-title"
+      aria-describedby="drive-reconnect-description"
+      onCancel={(event) => {
+        event.preventDefault();
+        onCancel();
+      }}
+    >
+      <div className="modal-card__header">
+        <h2 id="drive-reconnect-title">Google Drive отключён</h2>
+      </div>
+      <div className="modal-card__body">
+        <p id="drive-reconnect-description">Сессия истекла или была отозвана. Подключите Drive снова, чтобы возобновить синхронизацию.</p>
+        <div className="workflow-confirm-actions">
+          <button type="button" className="primary" onClick={onConnect}>{RU.driveModal.connect}</button>
+          <button type="button" onClick={onCancel} autoFocus>{RU.common.cancel}</button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
 export function DriveSettingsModal({
   isOpen,
   driveConnected,

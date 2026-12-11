@@ -27,7 +27,9 @@ export async function verifyDriveFolder(folderId, accessToken, fetcher = fetch) 
   const response = await fetcher(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(folderId)}?fields=id,name,mimeType,trashed,capabilities(canAddChildren)&supportsAllDrives=true`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
-  if (!response.ok) throw bindingBlocked("Нет доступа к рабочей папке Drive. Подключите нужный Google-аккаунт или запросите доступ редактора к этой папке.");
+  if (!response.ok) {
+    throw Object.assign(bindingBlocked("Нет доступа к рабочей папке Drive. Подключите нужный Google-аккаунт или запросите доступ редактора к этой папке."), { status: response.status });
+  }
   const data = await response.json();
   if (data.id !== folderId || data.trashed || data.mimeType !== "application/vnd.google-apps.folder" || !data.capabilities?.canAddChildren) {
     throw bindingBlocked("Рабочая папка удалена или недоступна для записи. Восстановите папку или запросите права редактора.");

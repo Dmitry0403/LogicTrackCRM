@@ -6,7 +6,7 @@ const saved = { owner_user_id: user.id, folder_id: "company-root", folder_name: 
 async function setup(page, { denied = false, conflict = false } = {}) {
   const writes = [];
   await page.addInitScript(() => {
-    localStorage.setItem("gdrive_tokens", JSON.stringify({ access_token: "google-token", expires_at: Date.now() + 3600000 }));
+    localStorage.setItem("gdrive_tokens", JSON.stringify({ access_token: "google-token", refresh_token: "google-refresh", expires_at: Date.now() + 3600000 }));
     localStorage.setItem("gdrive_selected_folder", JSON.stringify({ id: "wrong-local-folder", name: "Ошибочная локальная папка" }));
     const picker = {
       Action: { PICKED: "picked", CANCEL: "cancel" }, ViewId: { FOLDERS: "folders" },
@@ -74,6 +74,34 @@ test("missing access keeps the saved folder and reports the required Google acce
   await openDrive(page);
   await expect(page.getByTestId("drive-binding-status")).toHaveText("Рабочая папка недоступна");
   await expect(page.getByRole("link", { name: "Рабочая папка" })).toBeVisible();
+  expect(writes).toEqual([]);
+});
+
+test("revoked Google session disconnects Drive and preserves the folder", async ({ page }) => {
+  const writes = await setup(page);
+  let refreshRequests = 0;
+  await page.route("**/health", (route) => route.fulfill({ json: { status: "ok" } }));
+  await page.route("**/oauth/token", (route) => {
+    refreshRequests += 1;
+    return route.fulfill({ status: 400, json: { error: "invalid_grant", error_description: "Token has been expired or revoked." } });
+  });
+  await openDrive(page);
+  await expect(page.getByTestId("drive-binding-status")).toHaveText("Рабочая папка доступна");
+  await page.route("https://www.googleapis.com/drive/v3/files/company-root?**", (route) =>
+    route.fulfill({ status: 401, json: { error: { message: "Invalid Credentials" } } }));
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  const warning = page.getByRole("dialog", { name: "Google Drive отключён" });
+  await expect(warning).toBeVisible();
+  await expect(warning.getByRole("button", { name: "Подключить Drive" })).toBeVisible();
+  await warning.getByRole("button", { name: "Отмена" }).click();
+  await expect(warning).toHaveCount(0);
+  await expect(page.getByTestId("drive-hint")).toContainText("Сессия Google Drive истекла или была отозвана");
+  await expect(page.getByTestId("drive-select-folder")).toBeDisabled();
+  await expect(page.getByRole("link", { name: "Рабочая папка" })).toBeVisible();
+  expect(await page.evaluate(() => localStorage.getItem("gdrive_tokens"))).toBeNull();
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(warning).toHaveCount(0);
+  expect(refreshRequests).toBe(1);
   expect(writes).toEqual([]);
 });
 
